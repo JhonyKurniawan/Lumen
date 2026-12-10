@@ -1,0 +1,539 @@
+#include "webview2_bridge.h"
+
+#include <flutter/standard_method_codec.h>
+
+#include <cstring>
+#include <memory>
+#include <string>
+#include <utility>
+
+#include "webview2_com.h"
+
+namespace {
+
+constexpr UINT kToolbarHeight = 46;
+constexpr UINT_PTR kIdBtnDone = 1001;
+constexpr UINT_PTR kIdTimerPoll = 2001;
+constexpr wchar_t kPopupClassName[] = L"LumenWebView2AuthPopup";
+
+using RegisterFetcherFn = void(__cdecl*)(int(__cdecl*)(const char*, char**),
+                                         void(__cdecl*)(char*));
+using GetProxyUrlFn = size_t(__cdecl*)(char*, size_t);
+
+struct VerificationPopup : public std::enable_shared_from_this<VerificationPopup> {
+  HWND hwnd = nullptr;
+  HWND label_hwnd = nullptr;
+  HWND done_btn_hwnd = nullptr;
+  HWND parent_hwnd = nullptr;
+  HFONT ui_font = nullptr;
+
+  std::string initial_url;
+  std::string target_cookie_name;
+  std::string success_url_contains;
+  std::wstring profile_dir;
+  std::string proxy_url;
+  std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result;
+  std::function<void()> on_closed;
+
+  lumen_wv2::ComPtr<ICoreWebView2Environment> env;
+  lumen_wv2::ComPtr<ICoreWebView2Controller> controller;
+  lumen_wv2::ComPtr<ICoreWebView2> webview;
+  bool finishing = false;
+  bool nav_seen = false;
+  bool cookies_in_flight = false;
+
+  void ResizeChildren() {
+    if (!hwnd) return;
+    RECT rc{};
+    ::GetClientRect(hwnd, &rc);
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+    int btn_w = 148;
+    int pad = 10;
+    if (label_hwnd) {
+      ::MoveWindow(label_hwnd, pad, 12,
+                   (w - btn_w - pad * 3) > 80 ? (w - btn_w - pad * 3) : 80, 24,
+                   TRUE);
+    }
+    if (done_btn_hwnd) {
+      ::MoveWindow(done_btn_hwnd, w - btn_w - pad, 7, btn_w, 32, TRUE);
+    }
+    if (controller) {
+      RECT wv_rc{0, static_cast<LONG>(kToolbarHeight), rc.right,
+                 h > static_cast<int>(kToolbarHeight)
+                     ? rc.bottom
+                     : static_cast<LONG>(kToolbarHeight)};
+      controller->put_Bounds(wv_rc);
+    }
+  }
+
+  void Complete(bool ok, const std::string& cookies, const std::string& ua,
+                const std::string& final_url, bool has_target_cookie) {
+    if (finishing) return;
+    finishing = true;
+    ::KillTimer(hwnd, kIdTimerPoll);
+
+    if (result) {
+      if (ok && !cookies.empty()) {
+        flutter::EncodableMap map;
+        map[flutter::EncodableValue("cookies")] =
+            flutter::EncodableValue(cookies);
+        map[flutter::EncodableValue("userAgent")] = flutter::EncodableValue(ua);
+        map[flutter::EncodableValue("domainUrl")] =
+            flutter::EncodableValue(final_url);
+        map[flutter::EncodableValue("hasClearance")] =
+            flutter::EncodableValue(has_target_cookie);
+        result->Success(flutter::EncodableValue(map));
+      } else {
+        result->Success(flutter::EncodableValue());
+      }
+      result.reset();
+    }
+
+    if (controller) {
+      controller->Close();
+      controller.Reset();
+    }
+    webview.Reset();
+    env.Reset();
+
+    if (hwnd && ::IsWindow(hwnd)) {
+      ::DestroyWindow(hwnd);
+    }
+  }
+
+  void CaptureAndMaybeFinish(bool force_finish) {
+    if (finishing || !webview || cookies_in_flight) return;
+    auto wv2 = webview.As<ICoreWebView2_2>();
+    if (!wv2) return;
+
+    LPWSTR raw_uri = nullptr;
+    webview->get_Source(&raw_uri);
+    std::wstring current_uri = raw_uri ? raw_uri : L"";
+    if (raw_uri) ::CoTaskMemFree(raw_uri);
+    if (current_uri.empty() || current_uri == L"about:blank") {
+      if (force_finish) Complete(false, "", "", initial_url, false);
+      return;
+    }
+
+    LPWSTR raw_title = nullptr;
+    webview->get_DocumentTitle(&raw_title);
+    std::string title_utf8 =
+        raw_title ? lumen_wv2::WideToUtf8(raw_title) : "";
+    if (raw_title) ::CoTaskMemFree(raw_title);
+
+    std::string uri_utf8 = lumen_wv2::WideToUtf8(current_uri);
+    lumen_wv2::ComPtr<ICoreWebView2CookieManager> mgr;
+    if (FAILED(wv2->get_CookieManager(mgr.Put())) || !mgr) {
+      if (force_finish) Complete(false, "", "", uri_utf8, false);
+      return;
+    }
+
+    cookies_in_flight = true;
+    std::weak_ptr<VerificationPopup> weak = shared_from_this();
+    auto cb = lumen_wv2::ComCallback<ICoreWebView2GetCookiesCompletedHandler,
+                                     HRESULT, ICoreWebView2CookieList*>::
+        Create([weak, force_finish, uri_utf8, title_utf8](
+                   HRESULT hr, ICoreWebView2CookieList* list) -> HRESULT {
+          auto self = weak.lock();
+          if (!self) return S_OK;
+          self->cookies_in_flight = false;
+          if (self->finishing) return S_OK;
+          std::string cookie_header;
+          bool found_target = false;
+          if (SUCCEEDED(hr) && list) {
+            UINT count = 0;
+            list->get_Count(&count);
+            for (UINT i = 0; i < count; ++i) {
+              lumen_wv2::ComPtr<ICoreWebView2Cookie> c;
+              if (SUCCEEDED(list->GetValueAtIndex(i, c.Put())) && c) {
+                LPWSTR n = nullptr;
+                LPWSTR v = nullptr;
+                c->get_Name(&n);
+                c->get_Value(&v);
+                std::string name = n ? lumen_wv2::WideToUtf8(n) : "";
+                std::string val = v ? lumen_wv2::WideToUtf8(v) : "";
+                if (n) ::CoTaskMemFree(n);
+                if (v) ::CoTaskMemFree(v);
+                if (!name.empty() && !val.empty()) {
+                  if (!cookie_header.empty()) cookie_header += "; ";
+                  cookie_header += name + "=" + val;
+                  if (!self->target_cookie_name.empty() &&
+                      lumen_wv2::ToLowerAscii(name) ==
+                          lumen_wv2::ToLowerAscii(self->target_cookie_name)) {
+                    found_target = true;
+                  }
+                }
+              }
+            }
+          }
+
+          bool url_matched =
+              !self->success_url_contains.empty() &&
+              uri_utf8.find(self->success_url_contains) != std::string::npos;
+          bool title_clear = !lumen_wv2::IsChallengePageTitle(title_utf8) &&
+                             !lumen_wv2::IsUrlLikeTitle(title_utf8, uri_utf8);
+          bool auto_ready =
+              self->nav_seen && title_clear &&
+              ((!self->target_cookie_name.empty() && found_target) ||
+               url_matched);
+
+          if (!force_finish && !auto_ready) return S_OK;
+          if (cookie_header.empty()) {
+            if (force_finish && self->label_hwnd) {
+              ::SetWindowTextW(
+                  self->label_hwnd,
+                  L"Belum ada cookie sesi — tunggu halaman selesai dimuat lalu "
+                  L"klik Selesai & Simpan lagi.");
+            }
+            return S_OK;
+          }
+
+          auto ua_cb =
+              lumen_wv2::ComCallback<ICoreWebView2ExecuteScriptCompletedHandler,
+                                     HRESULT, LPCWSTR>::
+                  Create([weak, cookie_header, uri_utf8, found_target](
+                             HRESULT uhr, LPCWSTR res) -> HRESULT {
+                    auto inner = weak.lock();
+                    if (!inner || inner->finishing) return S_OK;
+                    std::string ua;
+                    if (SUCCEEDED(uhr) && res) {
+                      ua = lumen_wv2::UnquoteJsonString(
+                          lumen_wv2::WideToUtf8(res));
+                    }
+                    inner->Complete(true, cookie_header, ua, uri_utf8,
+                                    found_target);
+                    return S_OK;
+                  });
+          if (FAILED(self->webview->ExecuteScript(L"navigator.userAgent",
+                                                  ua_cb.Get()))) {
+            self->Complete(true, cookie_header, "", uri_utf8, found_target);
+          }
+          return S_OK;
+        });
+
+    if (FAILED(mgr->GetCookies(current_uri.c_str(), cb.Get()))) {
+      cookies_in_flight = false;
+      if (force_finish) Complete(false, "", "", uri_utf8, false);
+    }
+  }
+
+  void InitWebView2() {
+    lumen_wv2::EnsureDirectoryTree(profile_dir);
+    auto opts = lumen_wv2::CreateEnvOptionsForProxy(proxy_url);
+    std::weak_ptr<VerificationPopup> weak = shared_from_this();
+    auto env_cb = lumen_wv2::ComCallback<
+        ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler, HRESULT,
+        ICoreWebView2Environment*>::
+        Create([weak](HRESULT hr, ICoreWebView2Environment* created_env)
+                   -> HRESULT {
+          auto self = weak.lock();
+          if (!self || self->finishing) return S_OK;
+          if (FAILED(hr) || !created_env) {
+            if (self->result) {
+              self->result->Error(
+                  "webview2_init_failed",
+                  "Gagal menginisialisasi Microsoft Edge WebView2 (" +
+                      lumen_wv2::FormatHResult(hr) + ").");
+              self->result.reset();
+            }
+            self->Complete(false, "", "", self->initial_url, false);
+            return S_OK;
+          }
+          self->env = lumen_wv2::ComPtr<ICoreWebView2Environment>(created_env);
+          created_env->AddRef();
+
+          auto ctrl_cb = lumen_wv2::ComCallback<
+              ICoreWebView2CreateCoreWebView2ControllerCompletedHandler,
+              HRESULT, ICoreWebView2Controller*>::
+              Create([weak](HRESULT chr,
+                            ICoreWebView2Controller* created_ctrl) -> HRESULT {
+                auto s = weak.lock();
+                if (!s || s->finishing) return S_OK;
+                if (FAILED(chr) || !created_ctrl) {
+                  if (s->result) {
+                    s->result->Error(
+                        "webview2_controller_failed",
+                        "Gagal membuka tampilan WebView2 (" +
+                            lumen_wv2::FormatHResult(chr) + ").");
+                    s->result.reset();
+                  }
+                  s->Complete(false, "", "", s->initial_url, false);
+                  return S_OK;
+                }
+                s->controller =
+                    lumen_wv2::ComPtr<ICoreWebView2Controller>(created_ctrl);
+                created_ctrl->AddRef();
+                s->controller->get_CoreWebView2(s->webview.Put());
+                s->ResizeChildren();
+                s->controller->put_IsVisible(TRUE);
+
+                if (s->webview) {
+                  EventRegistrationToken tok{};
+                  auto nav_cb = lumen_wv2::ComCallback<
+                      ICoreWebView2NavigationCompletedEventHandler,
+                      ICoreWebView2*,
+                      ICoreWebView2NavigationCompletedEventArgs*>::
+                      Create([weak](ICoreWebView2*,
+                                    ICoreWebView2NavigationCompletedEventArgs*)
+                                 -> HRESULT {
+                        auto nav_self = weak.lock();
+                        if (!nav_self || nav_self->finishing) return S_OK;
+                        nav_self->nav_seen = true;
+                        nav_self->CaptureAndMaybeFinish(false);
+                        return S_OK;
+                      });
+                  s->webview->add_NavigationCompleted(nav_cb.Get(), &tok);
+                  std::wstring wurl = lumen_wv2::Utf8ToWide(s->initial_url);
+                  s->webview->Navigate(wurl.c_str());
+                  ::SetTimer(s->hwnd, kIdTimerPoll, 1000, nullptr);
+                }
+                return S_OK;
+              });
+          self->env->CreateCoreWebView2Controller(self->hwnd, ctrl_cb.Get());
+          return S_OK;
+        });
+
+    HRESULT hr = ::CreateCoreWebView2EnvironmentWithOptions(
+        nullptr, profile_dir.c_str(), opts.Get(), env_cb.Get());
+    if (FAILED(hr)) {
+      if (result) {
+        result->Error(
+            "webview2_unavailable",
+            "Microsoft Edge WebView2 gagal dimulai (" +
+                lumen_wv2::FormatHResult(hr) + ").");
+        result.reset();
+      }
+      Complete(false, "", "", initial_url, false);
+    }
+  }
+};
+
+LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  auto* holder = reinterpret_cast<std::shared_ptr<VerificationPopup>*>(
+      ::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+  VerificationPopup* popup = holder ? holder->get() : nullptr;
+  switch (msg) {
+    case WM_SIZE:
+      if (popup) popup->ResizeChildren();
+      return 0;
+    case WM_COMMAND:
+      if (popup && LOWORD(wp) == kIdBtnDone) {
+        popup->CaptureAndMaybeFinish(true);
+        return 0;
+      }
+      break;
+    case WM_TIMER:
+      if (popup && wp == kIdTimerPoll) {
+        popup->CaptureAndMaybeFinish(false);
+        return 0;
+      }
+      break;
+    case WM_CLOSE:
+      if (popup) {
+        popup->Complete(false, "", "", popup->initial_url, false);
+        return 0;
+      }
+      break;
+    case WM_NCDESTROY:
+      if (holder) {
+        ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        if (popup->ui_font) {
+          ::DeleteObject(popup->ui_font);
+          popup->ui_font = nullptr;
+        }
+        auto cb = std::move(popup->on_closed);
+        delete holder;
+        if (cb) cb();
+      }
+      return 0;
+  }
+  return ::DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void EnsurePopupClassRegistered() {
+  static bool registered = false;
+  if (registered) return;
+  WNDCLASSW wc{};
+  wc.lpfnWndProc = PopupWndProc;
+  wc.hInstance = ::GetModuleHandleW(nullptr);
+  wc.lpszClassName = kPopupClassName;
+  wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+  wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
+  ::RegisterClassW(&wc);
+  registered = true;
+}
+
+std::string ReadStringArg(const flutter::EncodableMap& args, const char* key) {
+  auto it = args.find(flutter::EncodableValue(key));
+  if (it != args.end() && std::holds_alternative<std::string>(it->second)) {
+    return std::get<std::string>(it->second);
+  }
+  return "";
+}
+
+}  // namespace
+
+DesktopWebViewBridge::DesktopWebViewBridge(HWND parent_hwnd,
+                                           flutter::BinaryMessenger* messenger)
+    : parent_hwnd_(parent_hwnd),
+      fetcher_(std::make_unique<WebView2SessionFetcher>(parent_hwnd)) {
+  channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+      messenger, "lumen/desktop_webview",
+      &flutter::StandardMethodCodec::GetInstance());
+  channel_->SetMethodCallHandler(
+      [this](const auto& call, auto result) {
+        HandleMethodCall(call, std::move(result));
+      });
+  RegisterCoreFetcherHook();
+}
+
+DesktopWebViewBridge::~DesktopWebViewBridge() = default;
+
+void DesktopWebViewBridge::RegisterCoreFetcherHook() {
+  if (core_hook_registered_) return;
+  HMODULE core = ::GetModuleHandleW(L"lumen_core.dll");
+  if (!core) {
+    core = ::LoadLibraryW(L"lumen_core.dll");
+  }
+  if (!core) return;
+  auto reg = reinterpret_cast<RegisterFetcherFn>(
+      ::GetProcAddress(core, "lumen_register_native_webview_fetcher"));
+  if (reg) {
+    reg(&WebView2SessionFetcher::StaticFetchCallback,
+        &WebView2SessionFetcher::StaticFreeCallback);
+    core_hook_registered_ = true;
+  }
+}
+
+std::string DesktopWebViewBridge::QueryActiveDohProxyUrl() {
+  HMODULE core = ::GetModuleHandleW(L"lumen_core.dll");
+  if (!core) return "";
+  auto fn = reinterpret_cast<GetProxyUrlFn>(
+      ::GetProcAddress(core, "lumen_get_active_doh_proxy_url"));
+  if (!fn) return "";
+  char buf[256] = {};
+  size_t len = fn(buf, sizeof(buf));
+  return len > 0 ? std::string(buf, len) : "";
+}
+
+void DesktopWebViewBridge::HandleMethodCall(
+    const flutter::MethodCall<flutter::EncodableValue>& call,
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+  RegisterCoreFetcherHook();
+
+  if (call.method_name() == "initBridge") {
+    if (call.arguments() &&
+        std::holds_alternative<flutter::EncodableMap>(*call.arguments())) {
+      const auto& args = std::get<flutter::EncodableMap>(*call.arguments());
+      std::string dir = ReadStringArg(args, "userDataDir");
+      if (!dir.empty() && fetcher_) {
+        fetcher_->SetProfileDir(lumen_wv2::Utf8ToWide(dir));
+      }
+    }
+    result->Success(
+        flutter::EncodableValue(lumen_wv2::IsWebView2RuntimeInstalled()));
+    return;
+  }
+
+  if (call.method_name() == "openVerification") {
+    if (!call.arguments() ||
+        !std::holds_alternative<flutter::EncodableMap>(*call.arguments())) {
+      result->Error("invalid_args", "Argumen openVerification tidak valid");
+      return;
+    }
+    const auto& args = std::get<flutter::EncodableMap>(*call.arguments());
+    std::string url = ReadStringArg(args, "url");
+    std::string title = ReadStringArg(args, "title");
+    std::string cookie_name = ReadStringArg(args, "cookieName");
+    std::string success_contains = ReadStringArg(args, "successUrlContains");
+    std::string user_data_dir = ReadStringArg(args, "userDataDir");
+    if (url.empty()) {
+      result->Error("invalid_url", "URL tidak boleh kosong");
+      return;
+    }
+    OpenVerificationWindow(url, title, cookie_name, success_contains,
+                           user_data_dir, std::move(result));
+    return;
+  }
+
+  result->NotImplemented();
+}
+
+void DesktopWebViewBridge::OpenVerificationWindow(
+    const std::string& url, const std::string& title,
+    const std::string& cookie_name, const std::string& success_url_contains,
+    const std::string& user_data_dir,
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+  EnsurePopupClassRegistered();
+  // Release any offscreen WebView2 sharing the same profile folder before opening
+  // the interactive window so proxy/environment options never conflict.
+  if (fetcher_) fetcher_->SuspendForInteractiveWindow();
+
+  auto popup = std::make_shared<VerificationPopup>();
+  popup->parent_hwnd = parent_hwnd_;
+  popup->initial_url = url;
+  popup->target_cookie_name = cookie_name;
+  popup->success_url_contains = success_url_contains;
+  popup->profile_dir = user_data_dir.empty()
+                           ? lumen_wv2::ResolveDefaultProfileDir()
+                           : lumen_wv2::Utf8ToWide(user_data_dir);
+  if (fetcher_) fetcher_->SetProfileDir(popup->profile_dir);
+  popup->proxy_url = QueryActiveDohProxyUrl();
+  popup->result = std::move(result);
+
+  int win_w = 980;
+  int win_h = 720;
+  int x = CW_USEDEFAULT;
+  int y = CW_USEDEFAULT;
+  RECT parent_rc{};
+  if (parent_hwnd_ && ::GetWindowRect(parent_hwnd_, &parent_rc)) {
+    x = parent_rc.left + ((parent_rc.right - parent_rc.left) - win_w) / 2;
+    y = parent_rc.top + ((parent_rc.bottom - parent_rc.top) - win_h) / 2;
+    if (x < 20) x = 20;
+    if (y < 20) y = 20;
+  }
+
+  std::wstring wtitle =
+      lumen_wv2::Utf8ToWide(title.empty() ? "Verifikasi · Lumen" : title);
+  HWND hwnd = ::CreateWindowExW(
+      0, kPopupClassName, wtitle.c_str(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, x,
+      y, win_w, win_h, parent_hwnd_, nullptr, ::GetModuleHandleW(nullptr),
+      nullptr);
+  if (!hwnd) {
+    if (popup->result) {
+      popup->result->Error("window_failed", "Gagal membuat jendela WebView2");
+    }
+    return;
+  }
+
+  popup->hwnd = hwnd;
+  auto* holder = new std::shared_ptr<VerificationPopup>(popup);
+  ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(holder));
+  popup->ui_font =
+      ::CreateFontW(-14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                    CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+  popup->label_hwnd = ::CreateWindowExW(
+      0, L"STATIC",
+      L"Selesaikan verifikasi di bawah. Jendela akan otomatis menyimpan sesi "
+      L"setelah halaman situs terbuka.",
+      WS_CHILD | WS_VISIBLE | SS_LEFT, 10, 12, 760, 24, hwnd, nullptr,
+      ::GetModuleHandleW(nullptr), nullptr);
+  popup->done_btn_hwnd = ::CreateWindowExW(
+      0, L"BUTTON", L"Selesai & Simpan",
+      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 810, 7, 148, 32, hwnd,
+      reinterpret_cast<HMENU>(kIdBtnDone), ::GetModuleHandleW(nullptr),
+      nullptr);
+  if (popup->ui_font) {
+    ::SendMessageW(popup->label_hwnd, WM_SETFONT,
+                   reinterpret_cast<WPARAM>(popup->ui_font), TRUE);
+    ::SendMessageW(popup->done_btn_hwnd, WM_SETFONT,
+                   reinterpret_cast<WPARAM>(popup->ui_font), TRUE);
+  }
+
+  popup->ResizeChildren();
+  ::ShowWindow(hwnd, SW_SHOW);
+  ::SetForegroundWindow(hwnd);
+  popup->InitWebView2();
+}

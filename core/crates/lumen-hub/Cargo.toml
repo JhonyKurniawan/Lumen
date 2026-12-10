@@ -1,0 +1,33 @@
+[package]
+name = "lumen-hub"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+axum.workspace = true
+hex.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+lumen-db = { path = "../lumen-db" }
+lumen-download = { path = "../lumen-download" }
+lumen-model = { path = "../lumen-model" }
+lumen-sync = { path = "../lumen-sync" }
+mdns-sd.workspace = true
+rand.workspace = true
+rcgen.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tower.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+lumen-net = { path = "../lumen-net" }
+tempfile = "3"

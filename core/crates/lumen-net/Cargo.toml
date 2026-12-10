@@ -1,0 +1,12 @@
+[package]
+name = "lumen-net"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+base64.workspace = true
+lumen-model = { path = "../lumen-model" }
+reqwest.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true

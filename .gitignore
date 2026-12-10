@@ -1,0 +1,43 @@
+# Rust
+target/
+**/*.rs.bk
+
+# Flutter / Dart
+.dart_tool/
+.packages
+.pub-cache/
+.pub/
+app/build/
+app/.flutter-plugins
+app/.flutter-plugins-dependencies
+app/windows/flutter/ephemeral/
+app/windows/third_party/
+app/android/.gradle/
+app/android/local.properties
+app/android/key.properties
+app/android/app/debug/
+app/android/app/profile/
+app/android/app/release/
+app/android/app/src/main/jniLibs/
+dist/
+
+# Secrets & environment
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.jks
+*.keystore
+credentials.json
+
+# OS & editors
+.DS_Store
+Thumbs.db
+.idea/
+*.iml
+.vscode/
+*.log
+*.db
+*.db-wal
+*.db-shm

@@ -1,0 +1,57 @@
+/* Screen-specific styles: player, video page, settings grid, mini player. */
+[hidden] { display: none !important; }
+
+.app.is-fullscreen .sidebar, .app.is-fullscreen .bottom-nav { display: none; }
+.app.is-fullscreen .main { padding: 0; }
+
+.player { position: relative; overflow: hidden; background: #0B0F16; color: #fff; }
+.player-full .player { height: 100dvh; }
+.player-inline .player { aspect-ratio: 16 / 9; border-radius: var(--radius-lg); }
+.player-stage { position: absolute; inset: 0; opacity: 0.85; }
+.player-stage svg { width: 100%; height: 100%; }
+.player-ui { position: absolute; inset: 0; display: grid; grid-template-rows: auto 1fr auto auto; background: linear-gradient(rgba(8, 12, 20, 0.62), rgba(8, 12, 20, 0.1) 30%, rgba(8, 12, 20, 0.1) 60%, rgba(8, 12, 20, 0.78)); }
+.player-top { display: flex; align-items: center; gap: 12px; padding: 14px 16px; }
+.player-top .grow { flex: 1; min-width: 0; }
+.player-center { display: flex; align-items: center; justify-content: center; gap: 36px; }
+.icon-btn.on-dark { color: #fff; }
+.icon-btn.on-dark:hover { background: rgba(255, 255, 255, 0.14); }
+.icon-btn.big { width: 52px; height: 52px; }
+.icon-btn.big svg.icon { width: 28px; height: 28px; }
+.icon-btn.huge { width: 72px; height: 72px; border-radius: 50%; background: rgba(255, 255, 255, 0.18); backdrop-filter: blur(8px); }
+.icon-btn.huge svg.icon { width: 34px; height: 34px; }
+svg.icon.flip { transform: scaleX(-1); }
+.gesture-hint { margin: 0; text-align: center; opacity: 0.7; padding: 0 16px 6px; }
+.player-inline .gesture-hint, .player-inline .player-center .big { display: none; }
+@media (min-width: 1100px) { .gesture-hint { display: none; } }
+.player-bottom { position: relative; display: grid; gap: 6px; padding: 8px 16px 14px; }
+.seek { width: 100%; accent-color: var(--lavender); flex: 1; }
+.player-tools { display: flex; align-items: center; gap: 4px; }
+.skip-pill { position: absolute; right: 16px; bottom: calc(100% + 6px); display: inline-flex; align-items: center; gap: 8px; padding: 10px 16px; border-radius: 999px; font-weight: 700; color: #fff; background: rgba(255, 255, 255, 0.16); border: 1px solid rgba(255, 255, 255, 0.35); backdrop-filter: blur(8px); }
+.next-card { position: absolute; right: 16px; bottom: calc(100% + 6px); display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px 14px; border-radius: var(--radius-md); background: rgba(20, 26, 38, 0.88); max-width: calc(100% - 32px); }
+.next-card .btn { padding: 8px 14px; background: var(--lavender); color: #1A1530; }
+.next-card .btn.ghost { background: rgba(255, 255, 255, 0.14); color: #fff; }
+.player .time { min-width: 42px; }
+
+.watch-layout { display: grid; gap: 24px; }
+@media (min-width: 1100px) { .watch-layout { grid-template-columns: minmax(0, 1fr) 360px; } }
+.watch-layout aside .list-item { grid-template-columns: 120px 1fr; }
+.watch-layout aside .list-item .cover.wide { width: 120px; }
+
+@media (min-width: 768px) {
+  .detail-hero { margin: -28px -28px 0 !important; padding: 28px 28px 0 !important; }
+  .detail-head { grid-template-columns: 180px 1fr !important; }
+}
+@media (min-width: 1100px) { .detail-hero { margin: -32px -40px 0 !important; padding: 32px 40px 0 !important; } }
+
+.settings-grid { display: grid; gap: 22px; }
+@media (min-width: 1100px) { .settings-grid { grid-template-columns: 1fr 1fr; align-items: start; } }
+.setting-wrap { flex-wrap: wrap; }
+.setting-wrap .tabs button { padding: 6px 14px; }
+@media (max-width: 520px) { .setting-wrap .tabs { width: 100%; } .setting-wrap .tabs button { flex: 1; } }
+
+.pip { position: fixed; right: 16px; bottom: 88px; z-index: 30; width: 240px; border-radius: var(--radius-md); overflow: hidden; background: #0B0F16; color: #fff; box-shadow: var(--shadow); animation: rise 220ms var(--ease); }
+@media (min-width: 768px) { .pip { bottom: 24px; width: 320px; } }
+.pip-body { display: block; width: 100%; aspect-ratio: 16 / 9; }
+.pip-body svg { width: 100%; height: 100%; display: block; }
+.pip-bar { display: flex; align-items: center; gap: 8px; padding: 4px 4px 4px 12px; }
+.pip-bar span { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

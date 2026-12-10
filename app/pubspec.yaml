@@ -1,0 +1,46 @@
+name: lumen_app
+description: "Lumen — media client desktop & Android dengan core Rust dan UI Flutter."
+publish_to: 'none'
+version: 0.1.18+19
+
+environment:
+  sdk: ^3.14.2
+
+dependencies:
+  flutter:
+    sdk: flutter
+  material_ui: ^1.1.0
+  flutter_rust_bridge: 2.11.1
+  flutter_svg: ^2.0.17
+  media_kit: ^1.1.11
+  media_kit_video: ^1.2.5
+  media_kit_libs_video: ^1.0.5
+  window_manager: ^0.4.3
+  tray_manager: ^0.2.4
+  qr_flutter: ^4.1.0
+
+dependency_overrides:
+  media_kit_video:
+    path: third_party/media_kit_video
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/icons/app_icon.ico
+    - assets/icons/app_icon.png
+  fonts:
+    - family: Plus Jakarta Sans
+      fonts:
+        - asset: assets/fonts/PlusJakartaSans-Regular.ttf
+          weight: 400
+        - asset: assets/fonts/PlusJakartaSans-SemiBold.ttf
+          weight: 600
+        - asset: assets/fonts/PlusJakartaSans-Bold.ttf
+          weight: 700
+        - asset: assets/fonts/PlusJakartaSans-ExtraBold.ttf
+          weight: 800
