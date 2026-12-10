@@ -48,8 +48,7 @@ Lumen memeriksa pembaruan otomatis saat dibuka. Anda juga dapat memeriksa secara
 ```text
 ├── app/        # Aplikasi UI Flutter (Windows & Android)
 ├── core/       # Workspace Rust (lumen-core, SQLite, WASM host, downloader, PC Hub)
-├── scripts/    # Skrip build Rust Android, installer Inno Setup, dan paket rilis
-└── docs/       # Spesifikasi produk, desain, arsitektur, dan roadmap
+└── scripts/    # Skrip build Rust Android, installer Inno Setup, dan paket rilis
 ```
 
 ## Build dari Source
@@ -70,12 +69,3 @@ Lumen memeriksa pembaruan otomatis saat dibuka. Anda juga dapat memeriksa secara
    powershell -ExecutionPolicy Bypass -File scripts/build_release.ps1 -Mode public
    ```
    Untuk build development dengan dukungan OTA APK lewat PC Hub lokal, gunakan `-Mode dev`.
-
-## Dokumentasi
-
-| Dokumen | Ringkasan |
-|---|---|
-| [docs/PRODUCT.md](docs/PRODUCT.md) | Spesifikasi fitur & keputusan produk |
-| [docs/DESIGN.md](docs/DESIGN.md) | Token warna, tipografi, dan pedoman antarmuka |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Arsitektur Rust/Flutter, skema DB, ABI ekstensi, dan PC Hub |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | Tahapan pengembangan dan status capaian |
