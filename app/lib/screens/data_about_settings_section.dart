@@ -2,10 +2,12 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
+import '../config/app_config.dart';
 import '../state/app_controller.dart';
 import '../theme/lumen_theme.dart';
 import '../widgets/lumen_controls.dart';
 import '../widgets/lumen_icons.dart';
+import '../widgets/public_update_dialog.dart';
 
 class DataAboutSettingsSection extends StatefulWidget {
   const DataAboutSettingsSection({super.key, required this.controller});
@@ -20,6 +22,7 @@ class DataAboutSettingsSection extends StatefulWidget {
 class _DataAboutSettingsSectionState extends State<DataAboutSettingsSection> {
   String _defaultBackupPath = '';
   bool _busy = false;
+  bool _checkingUpdate = false;
 
   @override
   void initState() {
@@ -149,7 +152,7 @@ class _DataAboutSettingsSectionState extends State<DataAboutSettingsSection> {
               Text('Lumen', style: Theme.of(ctx).textTheme.headlineMedium),
               const SizedBox(height: 4),
               Text(
-                'Versi 0.1.18 · $coreVer · Skema DB v$schemaVer',
+                'Versi $kAppVersion · $coreVer · Skema DB v$schemaVer',
                 textAlign: TextAlign.center,
                 style: Theme.of(ctx).textTheme.bodySmall,
               ),
@@ -169,7 +172,7 @@ class _DataAboutSettingsSectionState extends State<DataAboutSettingsSection> {
               showLicensePage(
                 context: context,
                 applicationName: 'Lumen',
-                applicationVersion: '0.1.18',
+                applicationVersion: kAppVersion,
               );
             },
             child: const Text('Lisensi'),
@@ -181,6 +184,19 @@ class _DataAboutSettingsSectionState extends State<DataAboutSettingsSection> {
         ],
       ),
     );
+  }
+
+  Future<void> _checkPublicUpdate() async {
+    if (_checkingUpdate) return;
+    setState(() => _checkingUpdate = true);
+    try {
+      await PublicUpdateCoordinator.checkAndPrompt(
+        context: context,
+        manual: true,
+      );
+    } finally {
+      if (mounted) setState(() => _checkingUpdate = false);
+    }
   }
 
   @override
@@ -237,10 +253,22 @@ class _DataAboutSettingsSectionState extends State<DataAboutSettingsSection> {
           children: [
             _row(
               context,
+              icon: LumenIconName.download,
+              title: 'Pembaruan aplikasi',
+              desc: 'Periksa versi terbaru Lumen untuk perangkat ini',
+              control: LumenButton(
+                key: const ValueKey('about_check_update_btn'),
+                label: _checkingUpdate ? 'Memeriksa...' : 'Cek pembaruan',
+                ghost: true,
+                onPressed: _checkingUpdate ? null : _checkPublicUpdate,
+              ),
+            ),
+            _row(
+              context,
               icon: LumenIconName.info,
               title: 'Tentang Lumen',
               desc:
-                  'v0.1.18 · ${widget.controller.backend.coreVersion()} · Skema v${widget.controller.backend.dbSchemaVersion()}',
+                  'v$kAppVersion · ${widget.controller.backend.coreVersion()} · Skema v${widget.controller.backend.dbSchemaVersion()}',
               control: TextButton(
                 onPressed: _showAboutDialog,
                 child: Text('Detail', style: TextStyle(color: colors.accentInk)),

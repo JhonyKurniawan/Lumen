@@ -6,6 +6,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
 
+import 'config/app_config.dart';
 import 'platform/android_platform.dart';
 import 'platform/desktop_tray.dart';
 import 'platform/desktop_webview.dart';
@@ -37,6 +38,7 @@ import 'state/lumen_backend.dart';
 import 'theme/lumen_theme.dart';
 import 'widgets/app_update_dialog.dart';
 import 'widgets/lumen_motion.dart';
+import 'widgets/public_update_dialog.dart';
 import 'widgets/tag_filter_matcher.dart';
 
 Future<void> main() async {
@@ -97,6 +99,7 @@ Future<void> main() async {
     LumenApp(
       controller: controller,
       initialHubRestore: hubRestoreFuture,
+      enableStartupUpdateCheck: true,
     ),
   );
 }
@@ -320,12 +323,14 @@ class LumenApp extends StatelessWidget {
     this.initialDestination = NavDestination.library,
     this.playerEngineFactory,
     this.initialHubRestore,
+    this.enableStartupUpdateCheck = false,
   });
 
   final AppController controller;
   final NavDestination initialDestination;
   final PlayerEngineFactory? playerEngineFactory;
   final Future<bool>? initialHubRestore;
+  final bool enableStartupUpdateCheck;
 
   @override
   Widget build(BuildContext context) {
@@ -343,6 +348,7 @@ class LumenApp extends StatelessWidget {
             initialDestination: initialDestination,
             playerEngineFactory: playerEngineFactory,
             initialHubRestore: initialHubRestore,
+            enableStartupUpdateCheck: enableStartupUpdateCheck,
           ),
         );
       },
@@ -356,12 +362,14 @@ class _LumenHome extends StatefulWidget {
     required this.initialDestination,
     this.playerEngineFactory,
     this.initialHubRestore,
+    this.enableStartupUpdateCheck = false,
   });
 
   final AppController controller;
   final NavDestination initialDestination;
   final PlayerEngineFactory? playerEngineFactory;
   final Future<bool>? initialHubRestore;
+  final bool enableStartupUpdateCheck;
 
   @override
   State<_LumenHome> createState() => _LumenHomeState();
@@ -397,11 +405,17 @@ class _LumenHomeState extends State<_LumenHome> with WidgetsBindingObserver {
     if (connected) {
       await widget.controller.refreshExtensions();
     }
-    if (mounted && Platform.isAndroid && connected) {
+    if (mounted && kEnableDevHubUpdate && Platform.isAndroid && connected) {
       await AppUpdateCoordinator.checkAndPrompt(
         context: context,
         controller: widget.controller,
       );
+      return;
+    }
+    if (mounted &&
+        widget.enableStartupUpdateCheck &&
+        (Platform.isWindows || Platform.isAndroid)) {
+      await PublicUpdateCoordinator.checkAndPrompt(context: context);
     }
   }
 
@@ -438,7 +452,7 @@ class _LumenHomeState extends State<_LumenHome> with WidgetsBindingObserver {
           }
         }
       }
-      if (connected && mounted && Platform.isAndroid) {
+      if (kEnableDevHubUpdate && connected && mounted && Platform.isAndroid) {
         unawaited(
           AppUpdateCoordinator.checkAndPrompt(
             context: context,

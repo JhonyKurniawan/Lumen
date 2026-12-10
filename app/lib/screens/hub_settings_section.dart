@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 
+import '../config/app_config.dart';
 import '../platform/desktop_tray.dart';
 import '../platform/secure_store.dart';
 import '../src/rust/api/dto.dart';
@@ -220,7 +221,7 @@ class _HubSettingsSectionState extends State<HubSettingsSection> {
     await widget.controller.refreshExtensions();
     if (mounted) {
       showLumenToast(context, 'Terhubung ke ${paired.pcName}');
-      if (Platform.isAndroid) {
+      if (kEnableDevHubUpdate && Platform.isAndroid) {
         unawaited(
           AppUpdateCoordinator.checkAndPrompt(
             context: context,
@@ -416,14 +417,15 @@ class _HubSettingsSectionState extends State<HubSettingsSection> {
                       onPressed: _busy ? null : _flushWaiting,
                     ),
                   ),
-                if (Platform.isAndroid)
+                if (kEnableDevHubUpdate && Platform.isAndroid)
                   _row(
                     context,
                     icon: LumenIconName.download,
-                    title: 'Pembaruan aplikasi',
-                    desc: 'Periksa versi terbaru Lumen APK dari PC Hub',
+                    title: 'Pembaruan aplikasi (Dev PC Hub)',
+                    desc: 'Periksa APK pengembangan terbaru dari PC Hub lokal',
                     control: LumenButton(
-                      label: 'Cek pembaruan',
+                      key: const ValueKey('hub_dev_check_update_btn'),
+                      label: 'Cek dari PC',
                       ghost: true,
                       onPressed: _busy
                           ? null

@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 
+import '../config/app_config.dart';
 import '../platform/secure_store.dart';
 import '../state/app_controller.dart';
 import '../src/rust/api/dto.dart';
@@ -137,7 +138,7 @@ class _ExtensionsScreenState extends State<ExtensionsScreen> {
     if (!mounted) return;
     showLumenToast(context, 'Terhubung ke ${paired.pcName}');
     await _load(silent: true);
-    if (mounted && Platform.isAndroid) {
+    if (kEnableDevHubUpdate && mounted && Platform.isAndroid) {
       unawaited(
         AppUpdateCoordinator.checkAndPrompt(
           context: context,
