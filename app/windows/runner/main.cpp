@@ -5,8 +5,29 @@
 #include "flutter_window.h"
 #include "utils.h"
 
+namespace {
+
+void StopRunningHeadlessTrayIfPresent() {
+  HWND tray_hwnd = ::FindWindowW(L"LumenHubTrayWindow", nullptr);
+  if (!tray_hwnd) return;
+  DWORD tray_pid = 0;
+  ::GetWindowThreadProcessId(tray_hwnd, &tray_pid);
+  HANDLE proc = tray_pid ? ::OpenProcess(SYNCHRONIZE, FALSE, tray_pid) : nullptr;
+  DWORD_PTR res = 0;
+  ::SendMessageTimeoutW(tray_hwnd, WM_APP + 42, 0, 0, SMTO_ABORTIFHUNG, 4000,
+                        &res);
+  if (proc) {
+    ::WaitForSingleObject(proc, 3000);
+    ::CloseHandle(proc);
+  }
+}
+
+}  // namespace
+
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
                       _In_ wchar_t *command_line, _In_ int show_command) {
+  StopRunningHeadlessTrayIfPresent();
+
   // Attach to console when present (e.g., 'flutter run') or create a
   // new console when running with a debugger.
   if (!::AttachConsole(ATTACH_PARENT_PROCESS) && ::IsDebuggerPresent()) {

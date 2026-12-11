@@ -61,6 +61,7 @@ pub struct HubServer {
     pub pc_name: String,
     state: ServerState,
     shutdown_tx: Option<oneshot::Sender<()>>,
+    server_thread: Option<std::thread::JoinHandle<()>>,
     _mdns: Option<MdnsAdvertiser>,
 }
 
@@ -107,7 +108,7 @@ impl HubServer {
         let router = build_router(state.clone());
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
-        std::thread::spawn(move || {
+        let server_thread = std::thread::spawn(move || {
             rt.block_on(async move {
                 loop {
                     tokio::select! {
@@ -127,7 +128,9 @@ impl HubServer {
                         }
                     }
                 }
+                drop(listener);
             });
+            rt.shutdown_timeout(std::time::Duration::from_millis(400));
         });
 
         let mdns = if enable_mdns {
@@ -149,6 +152,7 @@ impl HubServer {
             pc_name,
             state,
             shutdown_tx: Some(shutdown_tx),
+            server_thread: Some(server_thread),
             _mdns: mdns,
         })
     }
@@ -222,8 +226,12 @@ impl HubServer {
 
 impl Drop for HubServer {
     fn drop(&mut self) {
+        self._mdns.take();
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
+        }
+        if let Some(handle) = self.server_thread.take() {
+            let _ = handle.join();
         }
     }
 }

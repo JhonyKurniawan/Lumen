@@ -49,6 +49,7 @@ class AndroidPlatform {
       MethodChannel('com.lumen.lumen_app/platform');
 
   static final ValueNotifier<bool> isInNativePip = ValueNotifier<bool>(false);
+  static VoidCallback? onPipTogglePlay;
   static VoidCallback? onScheduleJobTick;
   static bool _initialized = false;
 
@@ -58,6 +59,8 @@ class AndroidPlatform {
     _channel.setMethodCallHandler((call) async {
       if (call.method == 'onPipChanged') {
         isInNativePip.value = call.arguments == true;
+      } else if (call.method == 'onPipTogglePlay') {
+        onPipTogglePlay?.call();
       } else if (call.method == 'onScheduleJobTick') {
         onScheduleJobTick?.call();
       }
@@ -80,21 +83,38 @@ class AndroidPlatform {
     }
   }
 
-  static Future<void> setPipAutoEnter(bool enabled) async {
+  static Future<void> setPipAutoEnter(
+    bool enabled, {
+    bool? isPlaying,
+    Size? videoSize,
+  }) async {
     if (!Platform.isAndroid) return;
     try {
       await _channel.invokeMethod<bool>('setPipAutoEnter', {
         'enabled': enabled,
+        'isPlaying': ?isPlaying,
+        if (videoSize != null && videoSize.width > 0 && videoSize.height > 0) ...{
+          'aspectWidth': videoSize.width.round(),
+          'aspectHeight': videoSize.height.round(),
+        },
       });
     } catch (_) {
       // Ignored in tests or devices without PiP support.
     }
   }
 
-  static Future<bool> enterPip() async {
+  static Future<bool> enterPip({Size? videoSize}) async {
     if (!Platform.isAndroid) return false;
     try {
-      return await _channel.invokeMethod<bool>('enterPip') ?? false;
+      return await _channel.invokeMethod<bool>('enterPip', {
+            if (videoSize != null &&
+                videoSize.width > 0 &&
+                videoSize.height > 0) ...{
+              'aspectWidth': videoSize.width.round(),
+              'aspectHeight': videoSize.height.round(),
+            },
+          }) ??
+          false;
     } catch (_) {
       return false;
     }
@@ -202,7 +222,8 @@ class AndroidPlatform {
     final cookies = map['cookies']?.trim() ?? '';
     final domainUrl = map['domainUrl']?.trim() ?? url;
     final userAgent = map['userAgent']?.trim() ?? '';
-    if (cookies.isEmpty) return null;
+    final verified = map['verified'] == 'true';
+    if (cookies.isEmpty && !verified) return null;
     return (cookies: cookies, domainUrl: domainUrl, userAgent: userAgent);
   }
 

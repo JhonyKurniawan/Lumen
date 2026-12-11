@@ -149,13 +149,15 @@ Future<bool> runChallengeVerificationFlow({
   }
 
   try {
-    await controller.backend.setSession(sourceId, domainUrl, cookies);
-    final payload = jsonEncode({'domainUrl': domainUrl, 'cookies': cookies});
-    await SecureStore.write(
-      controller.backend,
-      'session:$sourceId',
-      payload,
-    );
+    if (cookies.isNotEmpty) {
+      await controller.backend.setSession(sourceId, domainUrl, cookies);
+      final payload = jsonEncode({'domainUrl': domainUrl, 'cookies': cookies});
+      await SecureStore.write(
+        controller.backend,
+        'session:$sourceId',
+        payload,
+      );
+    }
     if (customUa.isNotEmpty) {
       await controller.updateSetting('ext_ua:$sourceId', customUa);
     }

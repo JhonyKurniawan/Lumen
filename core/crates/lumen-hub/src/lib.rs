@@ -515,6 +515,13 @@ mod tests {
         client
             .resume_download(item.id)
             .expect("remote resume failed");
+        for _ in 0..30 {
+            let list = client.list_downloads().expect("list after re-dispatch");
+            if list.iter().any(|d| d.id == item.id && d.state == "failed") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
 
         // Mark queued in PC DB to deterministically test remote pause -> paused -> resume -> cancel.
         {

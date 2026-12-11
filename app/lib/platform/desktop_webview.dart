@@ -73,12 +73,38 @@ class DesktopWebView {
     );
     if (raw == null) return null;
     final cookies = (raw['cookies'] as String? ?? '').trim();
-    if (cookies.isEmpty) return null;
+    final verified = raw['verified'] == true;
+    if (cookies.isEmpty && !verified) return null;
     return DesktopWebViewResult(
       cookies: cookies,
       userAgent: (raw['userAgent'] as String? ?? '').trim(),
       domainUrl: (raw['domainUrl'] as String? ?? url).trim(),
       hasClearance: raw['hasClearance'] == true,
     );
+  }
+
+  /// Hands off PC Hub serving to the lightweight native `lumen_hub_tray.exe`
+  /// process (no Flutter/Skia/ANGLE/libmpv) and stops the in-process Hub server.
+  /// Returns `true` when the headless tray host started and the caller may exit.
+  static Future<bool> handoffToHeadlessTray({required String appDir}) async {
+    if (!Platform.isWindows) return false;
+    try {
+      final ok = await _channel.invokeMethod<bool>('handoffToHeadlessTray', {
+        'appDir': appDir,
+      });
+      return ok == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Releases offscreen WebView2 resources and trims Windows process working set.
+  static Future<void> trimMemory() async {
+    if (!Platform.isWindows) return;
+    try {
+      await _channel.invokeMethod<bool>('trimMemory');
+    } catch (_) {
+      // Best-effort memory trim.
+    }
   }
 }

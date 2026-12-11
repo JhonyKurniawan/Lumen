@@ -21,6 +21,8 @@ struct PendingFetch {
   std::string req_json;
   std::string target_url;
   std::string target_origin;
+  bool can_direct_doc = false;
+  bool direct_doc_used = false;
   std::string resp_json;
   bool ok = false;
   HANDLE done_event = nullptr;
@@ -58,6 +60,18 @@ std::string ExtractJsonField(const std::string& json, const std::string& key) {
     }
   }
   return out;
+}
+
+bool IsDocumentGetJson(const std::string& req_json) {
+  std::string method = lumen_wv2::ToLowerAscii(ExtractJsonField(req_json, "method"));
+  if (!method.empty() && method != "get") return false;
+  std::string lower = lumen_wv2::ToLowerAscii(req_json);
+  if (lower.find("\"x-requested-with\"") != std::string::npos) return false;
+  if (lower.find("application/json") != std::string::npos &&
+      lower.find("text/html") == std::string::npos) {
+    return false;
+  }
+  return true;
 }
 
 }  // namespace
@@ -103,6 +117,7 @@ struct WebView2SessionFetcher::Impl {
     task->req_json = req_json_utf8;
     task->target_url = ExtractJsonField(task->req_json, "url");
     task->target_origin = lumen_wv2::ExtractUrlOrigin(task->target_url);
+    task->can_direct_doc = IsDocumentGetJson(task->req_json);
     if (task->target_url.empty() || task->target_origin.empty()) return 0;
 
     task->done_event = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -182,13 +197,13 @@ struct WebView2SessionFetcher::Impl {
     webview_.Reset();
     env_.Reset();
     current_origin_.clear();
-    waiting_origin_nav_ = false;
+    nav_mode_ = NavMode::kNone;
   }
 
   void FinishPending(bool ok, std::string resp_json) {
     auto task = std::move(active_);
     active_.reset();
-    waiting_origin_nav_ = false;
+    nav_mode_ = NavMode::kNone;
     if (!task) return;
     task->ok = ok;
     task->resp_json = std::move(resp_json);
@@ -238,28 +253,10 @@ struct WebView2SessionFetcher::Impl {
                     Create([this](ICoreWebView2*,
                                   ICoreWebView2NavigationCompletedEventArgs*)
                                -> HRESULT {
-                      if (!waiting_origin_nav_ || !active_) return S_OK;
-                      waiting_origin_nav_ = false;
-                      LPWSTR raw_title = nullptr;
-                      webview_->get_DocumentTitle(&raw_title);
-                      std::string title =
-                          raw_title ? lumen_wv2::WideToUtf8(raw_title) : "";
-                      if (raw_title) ::CoTaskMemFree(raw_title);
-
-                      // Never bypass an expired/new Cloudflare challenge;
-                      // return 403 so Lumen prompts the user visibly.
-                      if (lumen_wv2::IsChallengePageTitle(title)) {
-                        std::string resp =
-                            "{\"status\":403,\"headers\":[[\"cf-mitigated\","
-                            "\"challenge\"]],\"body\":\"cloudflare just a "
-                            "moment\",\"body_base64\":null,\"final_url\":\"" +
-                            lumen_wv2::JsonEscape(active_->target_url) + "\"}";
-                        current_origin_.clear();
-                        FinishPending(true, std::move(resp));
-                        return S_OK;
-                      }
-                      current_origin_ = active_->target_origin;
-                      ExecuteJsFetch();
+                      if (nav_mode_ == NavMode::kNone || !active_) return S_OK;
+                      NavMode mode = nav_mode_;
+                      nav_mode_ = NavMode::kNone;
+                      InspectLoadedDocument(mode);
                       return S_OK;
                     });
                 webview_->add_NavigationCompleted(nav_cb.Get(), &nav_tok);
@@ -281,10 +278,52 @@ struct WebView2SessionFetcher::Impl {
                             "LUMEN_FETCH:" + std::to_string(active_seq_) + ":";
                         if (msg_utf8.rfind(prefix, 0) == 0) {
                           std::string payload = msg_utf8.substr(prefix.size());
-                          if (payload == "ERR") {
+                          bool should_fallback =
+                              active_->can_direct_doc &&
+                              !active_->direct_doc_used &&
+                              (payload == "ERR" ||
+                               payload.find("\"status\":403") !=
+                                   std::string::npos ||
+                               payload.find("\"status\":503") !=
+                                   std::string::npos);
+                          if (should_fallback) {
+                            StartDirectDocumentNav();
+                          } else if (payload == "ERR") {
                             FinishPending(false, "");
                           } else {
                             FinishPending(true, std::move(payload));
+                          }
+                        } else {
+                          std::string doc_prefix =
+                              "LUMEN_DOC:" + std::to_string(active_seq_) + ":";
+                          if (msg_utf8.rfind(doc_prefix, 0) == 0) {
+                            std::string payload =
+                                msg_utf8.substr(doc_prefix.size());
+                            if (payload == "CHALLENGE") {
+                              std::string resp =
+                                  "{\"status\":403,\"headers\":[[\"cf-mitigated\","
+                                  "\"challenge\"]],\"body\":\"cloudflare just a "
+                                  "moment\",\"body_base64\":null,\"final_url\":\"" +
+                                  lumen_wv2::JsonEscape(active_->target_url) +
+                                  "\"}";
+                              current_origin_.clear();
+                              FinishPending(true, std::move(resp));
+                            } else if (payload == "ORIGIN_OK") {
+                              current_origin_ = active_->target_origin;
+                              ExecuteJsFetch();
+                            } else if (payload.rfind("DOC_OK:", 0) == 0) {
+                              std::string json = payload.substr(7);
+                              std::string final_url =
+                                  ExtractJsonField(json, "final_url");
+                              std::string final_origin =
+                                  lumen_wv2::ExtractUrlOrigin(final_url);
+                              current_origin_ = !final_origin.empty()
+                                                    ? final_origin
+                                                    : active_->target_origin;
+                              FinishPending(true, std::move(json));
+                            } else {
+                              FinishPending(false, "");
+                            }
                           }
                         }
                       }
@@ -305,13 +344,32 @@ struct WebView2SessionFetcher::Impl {
     }
   }
 
+  enum class NavMode { kNone, kOriginThenFetch, kDirectDocument };
+
+  void StartDirectDocumentNav() {
+    if (!active_ || !webview_) {
+      FinishPending(false, "");
+      return;
+    }
+    active_->direct_doc_used = true;
+    nav_mode_ = NavMode::kDirectDocument;
+    std::wstring nav_url = lumen_wv2::Utf8ToWide(active_->target_url);
+    if (FAILED(webview_->Navigate(nav_url.c_str()))) {
+      FinishPending(false, "");
+    }
+  }
+
   void EnsureOriginThenFetch() {
     if (!active_ || !webview_) {
       FinishPending(false, "");
       return;
     }
     if (current_origin_ != active_->target_origin) {
-      waiting_origin_nav_ = true;
+      if (active_->can_direct_doc) {
+        StartDirectDocumentNav();
+        return;
+      }
+      nav_mode_ = NavMode::kOriginThenFetch;
       std::wstring nav_url =
           lumen_wv2::Utf8ToWide(active_->target_origin + "/");
       if (FAILED(webview_->Navigate(nav_url.c_str()))) {
@@ -320,6 +378,37 @@ struct WebView2SessionFetcher::Impl {
       return;
     }
     ExecuteJsFetch();
+  }
+
+  void InspectLoadedDocument(NavMode mode) {
+    if (!active_ || !webview_) return;
+    ++active_seq_;
+    std::string seq = std::to_string(active_seq_);
+    bool want_html = (mode == NavMode::kDirectDocument);
+    std::string js =
+        "(function(){"
+        "var t=(document.title||'').trim();"
+        "var bt=(document.body&&document.body.innerText?document.body.innerText:'').trim();"
+        "var isChl=!!document.querySelector('#challenge-running,#challenge-stage,#cf-challenge-running,#challenge-form,.cf-browser-verification,iframe[src*=\"challenges.cloudflare.com\"],input[name=\"cf-turnstile-response\"]')"
+        "||/just a moment|checking your browser|attention required|verify you are human|one more step|ddos-guard/i.test(t)"
+        "||(bt.length<400&&/checking your browser|verify you are human|performing security verification|enable javascript and cookies/i.test(bt));"
+        "if(isChl){window.chrome.webview.postMessage('LUMEN_DOC:" +
+        seq + ":CHALLENGE');return;}";
+    if (want_html) {
+      js +=
+          "var html=document.documentElement?document.documentElement.outerHTML:'';"
+          "window.chrome.webview.postMessage('LUMEN_DOC:" +
+          seq +
+          ":DOC_OK:'+JSON.stringify({status:200,headers:[['content-type','text/html; charset=utf-8']],body:html,body_base64:null,final_url:location.href||''}));";
+    } else {
+      js += "window.chrome.webview.postMessage('LUMEN_DOC:" + seq +
+            ":ORIGIN_OK');";
+    }
+    js += "})();";
+    std::wstring wjs = lumen_wv2::Utf8ToWide(js);
+    if (FAILED(webview_->ExecuteScript(wjs.c_str(), nullptr))) {
+      FinishPending(false, "");
+    }
   }
 
   void ExecuteJsFetch() {
@@ -362,7 +451,7 @@ struct WebView2SessionFetcher::Impl {
   lumen_wv2::ComPtr<ICoreWebView2> webview_;
   std::mutex fetch_mutex_;
   std::shared_ptr<PendingFetch> active_;
-  bool waiting_origin_nav_ = false;
+  NavMode nav_mode_ = NavMode::kNone;
   uint64_t active_seq_ = 0;
 };
 

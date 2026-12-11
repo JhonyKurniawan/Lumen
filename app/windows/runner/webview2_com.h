@@ -233,7 +233,7 @@ inline std::string ToLowerAscii(std::string s) {
 
 inline bool IsChallengePageTitle(const std::string& title) {
   std::string lower = ToLowerAscii(title);
-  if (lower.empty()) return true;
+  if (lower.empty()) return false;
   return lower.find("just a moment") != std::string::npos ||
          lower.find("attention required") != std::string::npos ||
          lower.find("checking your browser") != std::string::npos ||

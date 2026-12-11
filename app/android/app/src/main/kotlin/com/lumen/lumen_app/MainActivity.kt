@@ -1,13 +1,18 @@
 package com.lumen.lumen_app
 
 import android.Manifest
+import android.app.PendingIntent
 import android.app.PictureInPictureParams
+import android.app.RemoteAction
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.drawable.Icon
 import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
@@ -27,6 +32,17 @@ class MainActivity : FlutterActivity() {
     private var channel: MethodChannel? = null
     private lateinit var secureStore: KeystoreSecureStore
     private var pipAutoEnterEnabled = false
+    private var pipIsPlaying = true
+    private var pipAspectW = 16
+    private var pipAspectH = 9
+    private var pipReceiverRegistered = false
+    private val pipActionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == ACTION_PIP_TOGGLE_PLAY) {
+                channel?.invokeMethod("onPipTogglePlay", null)
+            }
+        }
+    }
     private var pendingNotifResult: MethodChannel.Result? = null
     private var pendingLoginResult: MethodChannel.Result? = null
     private var pendingQrResult: MethodChannel.Result? = null
@@ -52,9 +68,25 @@ class MainActivity : FlutterActivity() {
             ch.setMethodCallHandler(::handleMethodCall)
             activeChannel = ch
         }
+        if (!pipReceiverRegistered) {
+            val filter = IntentFilter(ACTION_PIP_TOGGLE_PLAY)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(pipActionReceiver, filter, RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                registerReceiver(pipActionReceiver, filter)
+            }
+            pipReceiverRegistered = true
+        }
     }
 
     override fun onDestroy() {
+        if (pipReceiverRegistered) {
+            try {
+                unregisterReceiver(pipActionReceiver)
+            } catch (_: Exception) {}
+            pipReceiverRegistered = false
+        }
         if (activeChannel === channel) activeChannel = null
         super.onDestroy()
     }
@@ -70,10 +102,23 @@ class MainActivity : FlutterActivity() {
             "setPipAutoEnter" -> {
                 val enabled = call.argument<Boolean>("enabled") ?: false
                 pipAutoEnterEnabled = enabled
+                call.argument<Boolean>("isPlaying")?.let { pipIsPlaying = it }
+                val aw = call.argument<Int>("aspectWidth") ?: 0
+                val ah = call.argument<Int>("aspectHeight") ?: 0
+                if (aw > 0 && ah > 0) {
+                    pipAspectW = aw
+                    pipAspectH = ah
+                }
                 applyPipParams(enabled)
                 result.success(true)
             }
             "enterPip" -> {
+                val aw = call.argument<Int>("aspectWidth") ?: 0
+                val ah = call.argument<Int>("aspectHeight") ?: 0
+                if (aw > 0 && ah > 0) {
+                    pipAspectW = aw
+                    pipAspectH = ah
+                }
                 result.success(enterPipIfSupported())
             }
             "requestNotificationPermission" -> {
@@ -272,11 +317,13 @@ class MainActivity : FlutterActivity() {
                 val cookies = data.getStringExtra(LoginWebViewActivity.RESULT_COOKIES) ?: ""
                 val domainUrl = data.getStringExtra(LoginWebViewActivity.RESULT_DOMAIN_URL) ?: ""
                 val userAgent = data.getStringExtra(LoginWebViewActivity.RESULT_USER_AGENT) ?: ""
+                val verified = data.getBooleanExtra(LoginWebViewActivity.RESULT_VERIFIED, false)
                 cb?.success(
                     mapOf(
                         "cookies" to cookies,
                         "domainUrl" to domainUrl,
                         "userAgent" to userAgent,
+                        "verified" to if (verified) "true" else "false",
                     ),
                 )
             } else {
@@ -362,10 +409,35 @@ class MainActivity : FlutterActivity() {
         requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_POST_NOTIFICATIONS)
     }
 
+    private fun safePipRatio(): Rational {
+        val w = pipAspectW.coerceAtLeast(1)
+        val h = pipAspectH.coerceAtLeast(1)
+        val ratio = w.toDouble() / h.toDouble()
+        // Android requires PictureInPicture aspect ratio to be within [0.4184, 2.39].
+        return when {
+            ratio < 0.45 -> Rational(9, 20)
+            ratio > 2.35 -> Rational(21, 9)
+            else -> Rational(w, h)
+        }
+    }
+
     private fun buildPipParams(autoEnter: Boolean): PictureInPictureParams? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
+        val toggleIntent = Intent(ACTION_PIP_TOGGLE_PLAY).setPackage(packageName)
+        val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+        val pending = PendingIntent.getBroadcast(this, 6101, toggleIntent, piFlags)
+        val iconRes = if (pipIsPlaying) {
+            android.R.drawable.ic_media_pause
+        } else {
+            android.R.drawable.ic_media_play
+        }
+        val label = if (pipIsPlaying) "Jeda" else "Putar"
+        val action = RemoteAction(Icon.createWithResource(this, iconRes), label, label, pending)
+
         val builder = PictureInPictureParams.Builder()
-            .setAspectRatio(Rational(16, 9))
+            .setAspectRatio(safePipRatio())
+            .setActions(listOf(action))
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             builder.setAutoEnterEnabled(autoEnter)
             builder.setSeamlessResizeEnabled(true)
@@ -416,6 +488,7 @@ class MainActivity : FlutterActivity() {
 
     companion object {
         private const val CHANNEL_NAME = "com.lumen.lumen_app/platform"
+        private const val ACTION_PIP_TOGGLE_PLAY = "com.lumen.lumen_app.PIP_TOGGLE_PLAY"
         private const val REQ_POST_NOTIFICATIONS = 5102
         private const val REQ_LOGIN_WEBVIEW = 5103
         private const val REQ_QR_SCAN = 5104

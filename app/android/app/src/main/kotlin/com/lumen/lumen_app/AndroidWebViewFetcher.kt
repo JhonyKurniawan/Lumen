@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.Looper
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
@@ -13,6 +14,7 @@ import android.webkit.WebViewClient
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
 import androidx.webkit.WebViewFeature
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -27,13 +29,12 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Local loopback HTTP bridge that executes same-origin `fetch()` requests inside
- * a hidden Android `WebView` sharing `CookieManager` & Chromium TLS fingerprint
- * with `LoginWebViewActivity`.
+ * Local loopback HTTP bridge that executes requests inside a hidden Android `WebView`
+ * sharing `CookieManager` & Chromium TLS fingerprint with `LoginWebViewActivity`.
  *
  * Invoked by `lumen-net` ONLY after the user personally solved a Cloudflare
  * challenge in `LoginWebViewActivity`. Never attempts to bypass an expired
- * challenge: if Cloudflare presents a challenge title again, returns HTTP 403
+ * challenge: if Cloudflare presents a challenge page again, returns HTTP 403
  * so Lumen prompts the user visibly.
  */
 object AndroidWebViewFetcher {
@@ -55,10 +56,18 @@ object AndroidWebViewFetcher {
     private var pendingSeq: Int = 0
     private var pendingLatch: CountDownLatch? = null
     private var pendingResult: AtomicReference<String?>? = null
-    private var waitingOriginNav: Boolean = false
+    private var navMode: NavMode = NavMode.NONE
     private var pendingReqJson: String = ""
     private var pendingTargetUrl: String = ""
     private var pendingTargetOrigin: String = ""
+    private var pendingCanNavFallback: Boolean = false
+    private var pendingNavFallbackUsed: Boolean = false
+
+    private enum class NavMode {
+        NONE,
+        ORIGIN_THEN_FETCH,
+        DIRECT_DOCUMENT,
+    }
 
     @Synchronized
     fun ensureStarted(context: Context): Pair<Int, String> {
@@ -187,14 +196,33 @@ object AndroidWebViewFetcher {
         out.flush()
     }
 
+    private fun isDocumentGetRequest(reqObj: JSONObject): Boolean {
+        val method = reqObj.optString("method", "GET").trim().uppercase()
+        if (method != "GET") return false
+        val headers = reqObj.optJSONArray("headers") ?: return true
+        for (i in 0 until headers.length()) {
+            val pair = headers.optJSONArray(i) ?: continue
+            if (pair.length() < 2) continue
+            val k = pair.optString(0, "").trim().lowercase()
+            val v = pair.optString(1, "").trim().lowercase()
+            if (k == "x-requested-with") return false
+            if (k == "accept" && v.contains("application/json") && !v.contains("text/html")) {
+                return false
+            }
+        }
+        return true
+    }
+
     private fun fetchSync(reqJson: String): String? = synchronized(fetchLock) {
         val ctx = appContext ?: return null
-        val targetUrl = try {
-            JSONObject(reqJson).optString("url", "")
+        val reqObj = try {
+            JSONObject(reqJson)
         } catch (_: Exception) {
-            ""
+            return null
         }
+        val targetUrl = reqObj.optString("url", "")
         val origin = extractOrigin(targetUrl) ?: return null
+        val canDirectDoc = isDocumentGetRequest(reqObj)
         val latch = CountDownLatch(1)
         val resultRef = AtomicReference<String?>(null)
         val seq = seqCounter.incrementAndGet()
@@ -208,12 +236,22 @@ object AndroidWebViewFetcher {
                 pendingReqJson = reqJson
                 pendingTargetUrl = targetUrl
                 pendingTargetOrigin = origin
+                pendingCanNavFallback = canDirectDoc
+                pendingNavFallbackUsed = false
 
                 if (currentOrigin != origin) {
-                    waitingOriginNav = true
-                    wv.loadUrl("$origin/")
+                    if (canDirectDoc) {
+                        // Direct document navigation establishes real Sec-Fetch-Mode: navigate
+                        // headers and avoids CORS errors if the site redirects subdomains.
+                        pendingNavFallbackUsed = true
+                        navMode = NavMode.DIRECT_DOCUMENT
+                        wv.loadUrl(targetUrl)
+                    } else {
+                        navMode = NavMode.ORIGIN_THEN_FETCH
+                        wv.loadUrl("$origin/")
+                    }
                 } else {
-                    waitingOriginNav = false
+                    navMode = NavMode.NONE
                     executeJsFetch(wv, seq, reqJson)
                 }
             } catch (_: Exception) {
@@ -225,7 +263,7 @@ object AndroidWebViewFetcher {
         if (!done) {
             mainHandler.post {
                 if (pendingSeq == seq) {
-                    waitingOriginNav = false
+                    navMode = NavMode.NONE
                     pendingLatch = null
                     pendingResult = null
                 }
@@ -241,21 +279,19 @@ object AndroidWebViewFetcher {
         val cm = CookieManager.getInstance()
         cm.setAcceptCookie(true)
         val wv = WebView(ctx).apply {
+            layout(0, 0, 1080, 1920)
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             @Suppress("DEPRECATION")
             settings.saveFormData = false
             cm.setAcceptThirdPartyCookies(this, true)
+            webChromeClient = WebChromeClient()
             addJavascriptInterface(
                 object {
                     @JavascriptInterface
                     fun onFetchResult(seq: Int, payload: String) {
                         mainHandler.post {
-                            if (payload == "ERR") {
-                                finishPending(seq, null)
-                            } else {
-                                finishPending(seq, payload)
-                            }
+                            handleJsFetchResult(seq, payload)
                         }
                     }
                 },
@@ -264,30 +300,14 @@ object AndroidWebViewFetcher {
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
-                    if (!waitingOriginNav) return
-                    waitingOriginNav = false
+                    val mode = navMode
+                    if (mode == NavMode.NONE) return
                     val seq = pendingSeq
-                    val title = view?.title ?: ""
-                    if (isChallengePageTitle(title)) {
-                        currentOrigin = ""
-                        val cfResp = JSONObject().apply {
-                            put("status", 403)
-                            put("headers", org.json.JSONArray().put(
-                                org.json.JSONArray().put("cf-mitigated").put("challenge"),
-                            ))
-                            put("body", "cloudflare just a moment")
-                            put("body_base64", JSONObject.NULL)
-                            put("final_url", pendingTargetUrl)
-                        }.toString()
-                        finishPending(seq, cfResp)
-                        return
-                    }
-                    currentOrigin = pendingTargetOrigin
-                    if (view != null) {
-                        executeJsFetch(view, seq, pendingReqJson)
-                    } else {
-                        finishPending(seq, null)
-                    }
+                    // Allow a brief tick so document.title & DOM settle before inspecting.
+                    mainHandler.postDelayed({
+                        if (pendingSeq != seq || navMode != mode || view == null) return@postDelayed
+                        inspectLoadedPage(view, seq, mode)
+                    }, 180)
                 }
 
                 override fun onReceivedError(
@@ -296,8 +316,8 @@ object AndroidWebViewFetcher {
                     error: WebResourceError?,
                 ) {
                     super.onReceivedError(view, request, error)
-                    if (waitingOriginNav && request?.isForMainFrame == true) {
-                        waitingOriginNav = false
+                    if (navMode != NavMode.NONE && request?.isForMainFrame == true) {
+                        navMode = NavMode.NONE
                         currentOrigin = ""
                         finishPending(pendingSeq, null)
                     }
@@ -306,6 +326,114 @@ object AndroidWebViewFetcher {
         }
         webView = wv
         return wv
+    }
+
+    private fun handleJsFetchResult(seq: Int, payload: String) {
+        if (pendingSeq != seq) return
+        val wv = webView
+        if (payload == "ERR") {
+            if (wv != null && pendingCanNavFallback && !pendingNavFallbackUsed) {
+                pendingNavFallbackUsed = true
+                navMode = NavMode.DIRECT_DOCUMENT
+                wv.loadUrl(pendingTargetUrl)
+                return
+            }
+            finishPending(seq, null)
+            return
+        }
+        // If JS fetch() hit a 403/503 (e.g. Cloudflare checking Sec-Fetch-Dest: document),
+        // fall back once to real document navigation before surfacing a challenge error.
+        if (wv != null && pendingCanNavFallback && !pendingNavFallbackUsed) {
+            try {
+                val obj = JSONObject(payload)
+                val status = obj.optInt("status", 200)
+                if (status == 403 || status == 503) {
+                    pendingNavFallbackUsed = true
+                    navMode = NavMode.DIRECT_DOCUMENT
+                    wv.loadUrl(pendingTargetUrl)
+                    return
+                }
+            } catch (_: Exception) {
+                // Fall through and deliver payload as-is.
+            }
+        }
+        finishPending(seq, payload)
+    }
+
+    private fun inspectLoadedPage(wv: WebView, seq: Int, mode: NavMode) {
+        val includeHtml = mode == NavMode.DIRECT_DOCUMENT
+        val js = "(function(){" +
+            "var t=(document.title||'').trim();" +
+            "var bt=(document.body&&document.body.innerText?document.body.innerText:'').trim();" +
+            "var isChl=!!document.querySelector('#challenge-running,#challenge-stage,#cf-challenge-running,#challenge-form,.cf-browser-verification,iframe[src*=\"challenges.cloudflare.com\"],input[name=\"cf-turnstile-response\"]')" +
+            "||/just a moment|checking your browser|attention required|verify you are human|one more step|ddos-guard/i.test(t)" +
+            "||(bt.length<400&&/checking your browser|verify you are human|performing security verification|enable javascript and cookies/i.test(bt));" +
+            "return JSON.stringify({isChallenge:isChl,url:location.href||'',html:" +
+            (if (includeHtml) "(document.documentElement?document.documentElement.outerHTML:'')" else "''") +
+            "});" +
+            "})();"
+
+        wv.evaluateJavascript(js) { raw ->
+            if (pendingSeq != seq || navMode != mode) return@evaluateJavascript
+            navMode = NavMode.NONE
+            val obj = parseEvalJson(raw)
+            if (obj == null) {
+                currentOrigin = ""
+                finishPending(seq, null)
+                return@evaluateJavascript
+            }
+            val isChallenge = obj.optBoolean("isChallenge", false)
+            val finalUrl = obj.optString("url", pendingTargetUrl).ifBlank { pendingTargetUrl }
+            if (isChallenge) {
+                currentOrigin = ""
+                val cfResp = JSONObject().apply {
+                    put("status", 403)
+                    put(
+                        "headers",
+                        JSONArray().put(JSONArray().put("cf-mitigated").put("challenge")),
+                    )
+                    put("body", "cloudflare just a moment")
+                    put("body_base64", JSONObject.NULL)
+                    put("final_url", finalUrl)
+                }.toString()
+                finishPending(seq, cfResp)
+                return@evaluateJavascript
+            }
+
+            currentOrigin = extractOrigin(finalUrl) ?: pendingTargetOrigin
+            if (mode == NavMode.DIRECT_DOCUMENT) {
+                val html = obj.optString("html", "")
+                val docResp = JSONObject().apply {
+                    put("status", 200)
+                    put(
+                        "headers",
+                        JSONArray().put(
+                            JSONArray().put("content-type").put("text/html; charset=utf-8"),
+                        ),
+                    )
+                    put("body", html)
+                    put("body_base64", JSONObject.NULL)
+                    put("final_url", finalUrl)
+                }.toString()
+                finishPending(seq, docResp)
+            } else {
+                executeJsFetch(wv, seq, pendingReqJson)
+            }
+        }
+    }
+
+    private fun parseEvalJson(raw: String?): JSONObject? {
+        if (raw == null || raw == "null" || raw.isBlank()) return null
+        return try {
+            val unquoted = if (raw.startsWith("\"") && raw.endsWith("\"")) {
+                JSONObject("{\"v\":$raw}").getString("v")
+            } else {
+                raw
+            }
+            JSONObject(unquoted)
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun executeJsFetch(wv: WebView, seq: Int, reqJson: String) {
@@ -324,7 +452,7 @@ object AndroidWebViewFetcher {
 
     private fun finishPending(seq: Int, payload: String?) {
         if (pendingSeq != seq) return
-        waitingOriginNav = false
+        navMode = NavMode.NONE
         pendingResult?.set(payload)
         pendingLatch?.countDown()
         pendingLatch = null
@@ -338,16 +466,5 @@ object AndroidWebViewFetcher {
         if (u.port > 0) "$scheme://$host:${u.port}" else "$scheme://$host"
     } catch (_: Exception) {
         null
-    }
-
-    private fun isChallengePageTitle(rawTitle: String): Boolean {
-        val lower = rawTitle.trim().lowercase()
-        if (lower.isEmpty()) return true
-        return lower.contains("just a moment") ||
-            lower.contains("attention required") ||
-            lower.contains("checking your browser") ||
-            lower.contains("one more step") ||
-            lower.contains("verify you are human") ||
-            lower.contains("ddos-guard")
     }
 }

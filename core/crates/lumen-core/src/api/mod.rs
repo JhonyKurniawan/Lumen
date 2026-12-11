@@ -84,6 +84,21 @@ pub(crate) fn active_doh_proxy_url() -> Option<String> {
     rt.extensions.net().playback_http_proxy()
 }
 
+/// Synchronously stops the active PC Hub server and drops the in-process core runtime
+/// so the TCP port and SQLite handles are released cleanly during tray <-> UI handoff.
+pub(crate) fn stop_runtime_for_handoff() {
+    if let Ok(mut guard) = runtime_cell().write() {
+        if let Some(rt) = guard.take() {
+            if let Ok(mut hub_guard) = rt.hub_server.write() {
+                *hub_guard = None;
+            }
+            if let Ok(mut client_guard) = rt.hub_client.write() {
+                *client_guard = None;
+            }
+        }
+    }
+}
+
 #[frb(sync)]
 pub fn core_version() -> String {
     format!("Lumen Core v{}", env!("CARGO_PKG_VERSION"))

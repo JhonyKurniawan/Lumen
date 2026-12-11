@@ -1,5 +1,5 @@
 /// Current application version shown in Tentang and compared during public updates.
-const String kAppVersion = '0.2.0';
+const String kAppVersion = '0.2.1';
 
 /// GitHub repository (`OWNER/REPO`) hosting official Lumen releases.
 const String kReleaseRepo = String.fromEnvironment(

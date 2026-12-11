@@ -84,6 +84,7 @@ Future<void> main() async {
   await DesktopTrayController.instance.initialize(
     closeToTray: (controller.settings['hub_enabled'] ?? 'true') != 'false' &&
         (controller.settings['hub_close_to_tray'] ?? 'false') == 'true',
+    appDir: storage.appDir,
   );
   final hubRestoreFuture = _restorePairedHub(controller);
   unawaited(_restoreExtensionSessions(controller));
@@ -390,6 +391,10 @@ class _LumenHomeState extends State<_LumenHome> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    DesktopWindowController.isFloatingMiniPlayer
+        .addListener(_onExternalPipStateChanged);
+    AndroidPlatform.isInNativePip.addListener(_onExternalPipStateChanged);
+    DesktopWindowController.shouldFloatOnMinimize = () => _pipController != null;
     _hubSyncTimer = Timer.periodic(
       const Duration(minutes: 5),
       (_) => unawaited(_autoFlushAndSyncOnResume()),
@@ -397,6 +402,31 @@ class _LumenHomeState extends State<_LumenHome> with WidgetsBindingObserver {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(_checkStartupHubUpdates());
     });
+  }
+
+  void _onExternalPipStateChanged() {
+    if (mounted) setState(() {});
+  }
+
+  void _syncPipControllerAndroidAutoEnter() {
+    final pip = _pipController;
+    if (!Platform.isAndroid) return;
+    if (pip == null) {
+      if (_activePlayer == null) {
+        unawaited(AndroidPlatform.setPipAutoEnter(false));
+      }
+      return;
+    }
+    AndroidPlatform.onPipTogglePlay = () {
+      unawaited(pip.togglePlayPause());
+    };
+    unawaited(
+      AndroidPlatform.setPipAutoEnter(
+        pip.error == null,
+        isPlaying: pip.isPlaying,
+        videoSize: pip.videoSize,
+      ),
+    );
   }
 
   Future<void> _checkStartupHubUpdates() async {
@@ -476,9 +506,14 @@ class _LumenHomeState extends State<_LumenHome> with WidgetsBindingObserver {
   void dispose() {
     _hubSyncTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
+    DesktopWindowController.isFloatingMiniPlayer
+        .removeListener(_onExternalPipStateChanged);
+    AndroidPlatform.isInNativePip.removeListener(_onExternalPipStateChanged);
+    DesktopWindowController.shouldFloatOnMinimize = null;
     final pip = _pipController;
     _pipController = null;
     if (pip != null) {
+      pip.removeListener(_syncPipControllerAndroidAutoEnter);
       unawaited(pip.close().then((_) => pip.dispose()));
     }
     super.dispose();
@@ -542,7 +577,10 @@ class _LumenHomeState extends State<_LumenHome> with WidgetsBindingObserver {
   void _launchPlayer(PlayerLaunchRequest request) {
     final oldPip = _pipController;
     if (oldPip != null && oldPip != request.existingController) {
+      oldPip.removeListener(_syncPipControllerAndroidAutoEnter);
       unawaited(oldPip.close().then((_) => oldPip.dispose()));
+    } else if (oldPip != null) {
+      oldPip.removeListener(_syncPipControllerAndroidAutoEnter);
     }
     unawaited(DesktopWindowController.setMiniAlwaysOnTop(false));
     setState(() {
@@ -603,25 +641,31 @@ class _LumenHomeState extends State<_LumenHome> with WidgetsBindingObserver {
 
   bool _reclaimPipController(LumenPlayerController controller) {
     if (_pipController != controller) return false;
+    controller.removeListener(_syncPipControllerAndroidAutoEnter);
     unawaited(DesktopWindowController.setMiniAlwaysOnTop(false));
     setState(() => _pipController = null);
+    _syncPipControllerAndroidAutoEnter();
     return true;
   }
 
   void _moveToPip(LumenPlayerController controller) {
     final oldPip = _pipController;
     if (oldPip != null && oldPip != controller) {
+      oldPip.removeListener(_syncPipControllerAndroidAutoEnter);
       unawaited(oldPip.close().then((_) => oldPip.dispose()));
     }
+    controller.addListener(_syncPipControllerAndroidAutoEnter);
     setState(() {
       _activePlayer = null;
       _pipController = controller;
     });
+    _syncPipControllerAndroidAutoEnter();
   }
 
   void _expandPip() {
     final pip = _pipController;
     if (pip == null) return;
+    pip.removeListener(_syncPipControllerAndroidAutoEnter);
     unawaited(DesktopWindowController.setMiniAlwaysOnTop(false));
     setState(() {
       _pipController = null;
@@ -636,7 +680,9 @@ class _LumenHomeState extends State<_LumenHome> with WidgetsBindingObserver {
   Future<void> _closePip() async {
     final pip = _pipController;
     if (pip == null) return;
+    pip.removeListener(_syncPipControllerAndroidAutoEnter);
     setState(() => _pipController = null);
+    _syncPipControllerAndroidAutoEnter();
     await DesktopWindowController.setMiniAlwaysOnTop(false);
     await pip.close();
     pip.dispose();
@@ -646,6 +692,36 @@ class _LumenHomeState extends State<_LumenHome> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     final activePlayer = _activePlayer;
     final pip = _pipController;
+
+    // External floating mini-player mode on Windows/Desktop (frameless always-on-top)
+    // or Android OS Picture-in-Picture when _pipController is active:
+    // render ONLY the video view full-bleed so no app chrome crowds the mini window.
+    if (pip != null &&
+        activePlayer == null &&
+        DesktopWindowController.isFloatingMiniPlayer.value) {
+      return FloatingMiniPlayerWindow(
+        controller: pip,
+        onRestoreApp: () =>
+            unawaited(DesktopWindowController.setMiniAlwaysOnTop(false)),
+        onExpandPlayer: _expandPip,
+        onClose: () => unawaited(_closePip()),
+      );
+    }
+    if (pip != null &&
+        activePlayer == null &&
+        AndroidPlatform.isInNativePip.value) {
+      return ColoredBox(
+        color: LumenTokens.playerBg,
+        child: AnimatedBuilder(
+          animation: pip,
+          builder: (_, _) => pip.engine.buildVideoView(
+            subtitleFontSize: 14,
+            subtitleStyle: pip.subtitleStyle,
+          ),
+        ),
+      );
+    }
+
     final canPopApp = activePlayer == null &&
         _subStack.isEmpty &&
         _destination == NavDestination.library;

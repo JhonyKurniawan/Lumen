@@ -68,3 +68,33 @@ pub unsafe extern "C" fn lumen_get_active_doh_proxy_url(
     }
     bytes.len()
 }
+
+/// Initializes the headless Rust core (SQLite, DownloadManager, PC Hub server, mDNS)
+/// inside the lightweight Windows system-tray process (`lumen_hub_tray.exe`).
+/// Returns `1` on success, `0` on failure.
+///
+/// # Safety
+/// `app_dir_utf8` must be a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn lumen_start_headless_hub(app_dir_utf8: *const c_char) -> i32 {
+    if app_dir_utf8.is_null() {
+        return 0;
+    }
+    let Ok(app_dir) = unsafe { CStr::from_ptr(app_dir_utf8) }.to_str() else {
+        return 0;
+    };
+    if app_dir.trim().is_empty() {
+        return 0;
+    }
+    match crate::api::init_core(app_dir.to_string()) {
+        Ok(()) => 1,
+        Err(_) => 0,
+    }
+}
+
+/// Synchronously stops the running PC Hub server and tears down `CoreRuntime`
+/// so port 41777 is released immediately before handing off between UI and tray processes.
+#[no_mangle]
+pub extern "C" fn lumen_stop_headless_hub() {
+    crate::api::stop_runtime_for_handoff();
+}

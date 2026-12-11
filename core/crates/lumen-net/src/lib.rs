@@ -511,11 +511,23 @@ fn looks_like_cf_challenge(status: u16, headers: &[(String, String)], body: &str
     if has_cf_header {
         return true;
     }
+    let is_cf_server = headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("server") && v.to_ascii_lowercase().contains("cloudflare")
+    });
     let lower = body.to_ascii_lowercase();
-    lower.contains("cloudflare")
-        && (lower.contains("just a moment")
-            || lower.contains("challenge-platform")
-            || lower.contains("cf-browser-verification"))
+    let has_challenge_marker = lower.contains("just a moment")
+        || lower.contains("challenge-platform")
+        || lower.contains("cf-browser-verification")
+        || lower.contains("__cf_chl_")
+        || lower.contains("cf-turnstile")
+        || lower.contains("checking your browser")
+        || lower.contains("attention required")
+        || lower.contains("verify you are human")
+        || lower.contains("ddos-guard");
+    if has_challenge_marker && (lower.contains("cloudflare") || is_cf_server || lower.contains("ddos-guard") || lower.contains("__cf_chl_") || lower.contains("challenge-platform")) {
+        return true;
+    }
+    is_cf_server && (lower.contains("<title>") && has_challenge_marker)
 }
 
 fn load_env_ca_cert() -> Option<Vec<u8>> {
@@ -526,6 +538,25 @@ fn load_env_ca_cert() -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broad_cf_challenge_detection_covers_turnstile_and_ignores_200() {
+        assert!(looks_like_cf_challenge(
+            403,
+            &[("server".to_string(), "cloudflare".to_string())],
+            "<html><title>Attention Required!</title><body>cf-turnstile</body></html>",
+        ));
+        assert!(looks_like_cf_challenge(
+            503,
+            &[],
+            "<html><body>Checking your browser before accessing... __cf_chl_tk</body></html>",
+        ));
+        assert!(!looks_like_cf_challenge(
+            200,
+            &[("server".to_string(), "cloudflare".to_string())],
+            "<html><title>Daftar Anime - Samehadaku</title></html>",
+        ));
+    }
 
     #[test]
     fn constructs_net_client_and_manages_extension_cookies() {

@@ -51,3 +51,18 @@ target_include_directories(${BINARY_NAME} PRIVATE
 
 # Run the Flutter tool portions of the build. This must not be removed.
 add_dependencies(${BINARY_NAME} flutter_assemble)
+
+# Lightweight headless PC Hub system tray host (no Flutter/Skia/ANGLE/libmpv).
+add_executable(lumen_hub_tray WIN32
+  "hub_tray_main.cpp"
+  "Runner.rc"
+  "runner.exe.manifest"
+)
+apply_standard_settings(lumen_hub_tray)
+target_compile_definitions(lumen_hub_tray PRIVATE "NOMINMAX")
+target_compile_definitions(lumen_hub_tray PRIVATE "FLUTTER_VERSION=\"${FLUTTER_VERSION}\"")
+target_compile_definitions(lumen_hub_tray PRIVATE "FLUTTER_VERSION_MAJOR=${FLUTTER_VERSION_MAJOR}")
+target_compile_definitions(lumen_hub_tray PRIVATE "FLUTTER_VERSION_MINOR=${FLUTTER_VERSION_MINOR}")
+target_compile_definitions(lumen_hub_tray PRIVATE "FLUTTER_VERSION_PATCH=${FLUTTER_VERSION_PATCH}")
+target_compile_definitions(lumen_hub_tray PRIVATE "FLUTTER_VERSION_BUILD=${FLUTTER_VERSION_BUILD}")
+target_link_libraries(lumen_hub_tray PRIVATE "shell32.lib" "user32.lib")

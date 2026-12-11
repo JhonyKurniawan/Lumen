@@ -193,8 +193,18 @@ class _FullPlayerScreenState extends State<FullPlayerScreen> {
   void _syncAndroidPip() {
     if (!Platform.isAndroid) return;
     final active = _controller.isPlaying || !_controller.loading;
+    final enabled = active && _controller.error == null;
+    if (enabled) {
+      AndroidPlatform.onPipTogglePlay = () {
+        unawaited(_controller.togglePlayPause());
+      };
+    }
     unawaited(
-      AndroidPlatform.setPipAutoEnter(active && _controller.error == null),
+      AndroidPlatform.setPipAutoEnter(
+        enabled,
+        isPlaying: _controller.isPlaying,
+        videoSize: _controller.videoSize,
+      ),
     );
   }
 
@@ -237,7 +247,9 @@ class _FullPlayerScreenState extends State<FullPlayerScreen> {
       await DesktopWindowController.setFullScreen(false);
     }
     if (Platform.isAndroid) {
-      final entered = await AndroidPlatform.enterPip();
+      final entered = await AndroidPlatform.enterPip(
+        videoSize: _controller.videoSize,
+      );
       if (entered) return;
     }
     _handedToPip = true;
@@ -248,7 +260,9 @@ class _FullPlayerScreenState extends State<FullPlayerScreen> {
   @override
   void dispose() {
     _controller.removeListener(_onControllerChanged);
-    unawaited(AndroidPlatform.setPipAutoEnter(false));
+    if (!_handedToPip) {
+      unawaited(AndroidPlatform.setPipAutoEnter(false));
+    }
     _restoreAndroidSystemUi();
     unawaited(_controller.restoreSystemControls(notify: false));
     if (_isOsFullScreen) {
@@ -328,6 +342,40 @@ class _InlinePlayerViewState extends State<InlinePlayerView> {
       },
     );
     unawaited(_controller.loadCurrentEpisode());
+    _controller.addListener(_syncInlineAndroidPip);
+    AndroidPlatform.isInNativePip.addListener(_onAndroidNativePipChanged);
+    _syncInlineAndroidPip();
+  }
+
+  void _onAndroidNativePipChanged() {
+    if (!mounted || !Platform.isAndroid) return;
+    if (AndroidPlatform.isInNativePip.value &&
+        !_inExternalView &&
+        _controller.error == null) {
+      setState(() {
+        _inExternalView = true;
+        _inPip = true;
+      });
+      widget.onMoveToPip(_controller);
+    }
+  }
+
+  void _syncInlineAndroidPip() {
+    if (!Platform.isAndroid || _inExternalView) return;
+    final enabled = (_controller.isPlaying || !_controller.loading) &&
+        _controller.error == null;
+    if (enabled) {
+      AndroidPlatform.onPipTogglePlay = () {
+        unawaited(_controller.togglePlayPause());
+      };
+    }
+    unawaited(
+      AndroidPlatform.setPipAutoEnter(
+        enabled,
+        isPlaying: _controller.isPlaying,
+        videoSize: _controller.videoSize,
+      ),
+    );
   }
 
   void _enterFullscreen() {
@@ -364,6 +412,9 @@ class _InlinePlayerViewState extends State<InlinePlayerView> {
       _inPip = true;
     });
     widget.onMoveToPip(_controller);
+    if (Platform.isAndroid) {
+      unawaited(AndroidPlatform.enterPip(videoSize: _controller.videoSize));
+    }
   }
 
   void _reclaimFromPip() {
@@ -378,7 +429,10 @@ class _InlinePlayerViewState extends State<InlinePlayerView> {
 
   @override
   void dispose() {
+    AndroidPlatform.isInNativePip.removeListener(_onAndroidNativePipChanged);
+    _controller.removeListener(_syncInlineAndroidPip);
     if (!_inExternalView) {
+      unawaited(AndroidPlatform.setPipAutoEnter(false));
       unawaited(_controller.close().then((_) => _controller.dispose()));
     }
     super.dispose();
